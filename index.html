@@ -1616,6 +1616,69 @@
       }
 
       // Update main player cover display
+      function updateMainCoverUI() {
+        const track = tracks[currentIndex];
+        if (!track) {
+          artWrap.classList.remove('has-cover');
+          artCoverImg.removeAttribute('src');
+          changeCoverBtn.disabled = true;
+          removeCoverBtn.style.display = 'none';
+          return;
+        }
+        changeCoverBtn.disabled = false;
+        if (track.coverUrl) {
+          artCoverImg.src = track.coverUrl;
+          artWrap.classList.add('has-cover');
+          removeCoverBtn.style.display = 'inline-flex';
+        } else {
+          artWrap.classList.remove('has-cover');
+          artCoverImg.removeAttribute('src');
+          removeCoverBtn.style.display = 'none';
+        }
+      }
+
+      // Assign cover image file to a specific track
+      function setTrackCover(index, file) {
+        if (index < 0 || index >= tracks.length || !file) return;
+        if (!isImageFile(file)) {
+          showToast('يرجى اختيار ملف صورة مدعوم (JPG, PNG, WEBP, GIF)');
+          return;
+        }
+        const track = tracks[index];
+        if (track.coverUrl) {
+          URL.revokeObjectURL(track.coverUrl);
+        }
+        track.coverUrl = URL.createObjectURL(file);
+        if (index === currentIndex) {
+          updateMainCoverUI();
+          if ('mediaSession' in navigator && navigator.mediaSession.metadata) {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: track.name,
+              artist: 'نبض | مشغل الموسيقى المحلي',
+              album: track.ext,
+              artwork: [{ src: track.coverUrl }]
+            });
+          }
+        }
+        renderPlaylist();
+        showToast('تم تحديث صورة الأغنية بنجاح');
+      }
+
+      // Remove cover image from a specific track
+      function removeTrackCover(index) {
+        if (index < 0 || index >= tracks.length) return;
+        const track = tracks[index];
+        if (track.coverUrl) {
+          URL.revokeObjectURL(track.coverUrl);
+          track.coverUrl = null;
+        }
+        if (index === currentIndex) {
+          updateMainCoverUI();
+        }
+        renderPlaylist();
+        showToast('تمت إزالة صورة الأغنية');
+      }
+
       // Initialize Web Audio API context for the visualizer & EQ
       function initAudioContext() {
         if (audioCtx) {
