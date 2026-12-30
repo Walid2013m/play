@@ -849,6 +849,7 @@
     }
 
     .main-controls {
+      direction: ltr;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1189,7 +1190,7 @@
             <div class="brand-sub">مشغل الموسيقى المحلي</div>
           </div>
         </div>
-        <span class="track-count-badge" id="trackCount">0 أغنية</span>
+        <span class="track-count-badge" id="trackCount">لا أغاني</span>
       </div>
 
       <div class="sidebar-actions">
@@ -1473,7 +1474,8 @@
 
         <div class="shortcuts-hint">
           <span><kbd>Space</kbd> تشغيل / إيقاف</span>
-          <span><kbd>←</kbd> <kbd>→</kbd> تقديم / ترجيع 5 ثوانٍ</span>
+          <span><kbd>→</kbd> تقديم 5 ثوانٍ</span>
+          <span><kbd>←</kbd> ترجيع 5 ثوانٍ</span>
           <span><kbd>↑</kbd> <kbd>↓</kbd> رفع / خفض الصوت</span>
         </div>
       </section>
@@ -1494,6 +1496,7 @@
       let analyser = null;
       let sourceNode = null;
       let eqFilters = [];
+      let preamp = null;
       let dataArray = null;
       let visualizerRaf = null;
 
@@ -1520,6 +1523,7 @@
       let isSeeking = false;
       let lastVolume = 0.85;
       let toastTimer = null;
+      const played = new Set(); // shuffle: tracks already heard this round
 
       // DOM elements
       const addBtn = document.getElementById('addBtn');
@@ -1570,6 +1574,72 @@
       const toastEl = document.getElementById('toast');
 
       audio.volume = lastVolume;
+
+      // Saved library (IndexedDB)
+      const dbReady = new Promise((resolve) => {
+        try {
+          const open = indexedDB.open('nabd-player', 1);
+          open.onupgradeneeded = () => open.result.createObjectStore('tracks', { keyPath: 'id' });
+          open.onsuccess = () => resolve(open.result);
+          open.onerror = () => resolve(null);
+        } catch (err) {
+          resolve(null);
+        }
+      });
+
+      async function dbRun(action) {
+        const db = await dbReady;
+        if (!db) throw new Error('storage unavailable');
+        return new Promise((resolve, reject) => {
+          const tx = db.transaction('tracks', 'readwrite');
+          const request = action(tx.objectStore('tracks'));
+          tx.oncomplete = () => resolve(request.result);
+          tx.onabort = tx.onerror = () => reject(tx.error);
+        });
+      }
+
+      function saveTrack({ id, order, name, ext, file, cover }) {
+        dbRun((store) => store.put({ id, order, name, ext, file, cover }))
+          .catch(() => showToast('تعذر الحفظ في المتصفح، قد تكون المساحة ممتلئة'));
+      }
+
+      function forget(action) {
+        dbRun(action).catch(() => showToast('تعذر تحديث التخزين في المتصفح'));
+      }
+
+      async function restoreLibrary() {
+        let saved;
+        try {
+          saved = await dbRun((store) => store.getAll());
+        } catch (err) {
+          showToast('الحفظ غير متاح في هذا المتصفح');
+          return;
+        }
+        const known = new Set(tracks.map((t) => t.id));
+        const restored = saved
+          .filter((t) => !known.has(t.id))
+          .sort((a, b) => a.order - b.order)
+          .map((t) => ({
+            ...t,
+            url: URL.createObjectURL(t.file),
+            coverUrl: t.cover ? URL.createObjectURL(t.cover) : null,
+            duration: null
+          }));
+        if (!restored.length) return;
+        tracks = restored.concat(tracks);
+        if (currentIndex !== -1) currentIndex += restored.length;
+        restored.forEach(loadTrackDuration);
+        if (currentIndex === -1) loadTrack(0, false);
+        else renderPlaylist();
+      }
+
+      function countLabel(n, added = false) {
+        if (n === 0) return 'لا أغاني';
+        if (n === 1) return 'أغنية واحدة';
+        if (n === 2) return added ? 'أغنيتين' : 'أغنيتان';
+        const rest = n % 100;
+        return `${n} ${rest >= 3 && rest <= 10 ? 'أغانٍ' : 'أغنية'}`;
+      }
 
       // Helpers
       function showToast(message) {
@@ -1649,6 +1719,8 @@
           URL.revokeObjectURL(track.coverUrl);
         }
         track.coverUrl = URL.createObjectURL(file);
+        track.cover = file;
+        saveTrack(track);
         if (index === currentIndex) {
           updateMainCoverUI();
           if ('mediaSession' in navigator && navigator.mediaSession.metadata) {
@@ -1671,8 +1743,13 @@
         if (track.coverUrl) {
           URL.revokeObjectURL(track.coverUrl);
           track.coverUrl = null;
+          track.cover = null;
+          saveTrack(track);
         }
         if (index === currentIndex) {
+          if ('mediaSession' in navigator && navigator.mediaSession.metadata) {
+            navigator.mediaSession.metadata.artwork = [];
+          }
           updateMainCoverUI();
         }
         renderPlaylist();
@@ -1712,21 +1789,30 @@
           });
 
           // Connect chain: source -> eqFilters -> analyser -> destination
-          let prevNode = sourceNode;
+          preamp = audioCtx.createGain();
+          sourceNode.connect(preamp);
+          let prevNode = preamp;
           eqFilters.forEach((filter) => {
             prevNode.connect(filter);
             prevNode = filter;
           });
           prevNode.connect(analyser);
           analyser.connect(audioCtx.destination);
+          updatePreamp();
           dataArray = new Uint8Array(analyser.frequencyBinCount);
         } catch (err) {
           console.warn('Web Audio API unavailable:', err);
         }
       }
 
+      // Lower the input by the largest boost to avoid clipping
+      function updatePreamp() {
+        if (preamp) preamp.gain.value = Math.pow(10, -Math.max(0, ...eqGains) / 20);
+      }
+
       // Apply EQ band gain and update UI label
       function updateEqBandUI(index, gainValue) {
+        updatePreamp();
         const valEl = document.getElementById(`eqVal${index}`);
         const slider = eqSliders[index];
         if (slider) {
@@ -1762,11 +1848,22 @@
         vCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
 
-      window.addEventListener('resize', resizeCanvas);
+      window.addEventListener('resize', () => {
+        resizeCanvas();
+        drawVisualizer();
+      });
       resizeCanvas();
+
+      function drawBar(x, y, w, h) {
+        vCtx.beginPath();
+        if (vCtx.roundRect) vCtx.roundRect(x, y, w, h, [6, 6, 2, 2]);
+        else vCtx.rect(x, y, w, h);
+        vCtx.fill();
+      }
 
       // Render frequency visualizer
       function drawVisualizer() {
+        cancelAnimationFrame(visualizerRaf);
         const width = visualizerCanvas.parentElement.clientWidth;
         const height = visualizerCanvas.parentElement.clientHeight;
         vCtx.clearRect(0, 0, width, height);
@@ -1792,13 +1889,11 @@
             const y = height - barHeight - 8;
 
             vCtx.fillStyle = gradient;
-            vCtx.beginPath();
-            vCtx.roundRect(x, y, barWidth, barHeight, [6, 6, 2, 2]);
-            vCtx.fill();
+            drawBar(x, y, barWidth, barHeight);
           }
         } else {
           // Calm idle baseline bars
-          const t = Date.now() * 0.002;
+          const t = 0;
           for (let i = 0; i < barCount; i++) {
             const wave = Math.sin(t + i * 0.35) * 0.5 + 0.5;
             const barHeight = 6 + wave * 10;
@@ -1806,13 +1901,11 @@
             const y = height - barHeight - 8;
 
             vCtx.fillStyle = 'rgba(212, 212, 216, 0.2)';
-            vCtx.beginPath();
-            vCtx.roundRect(x, y, barWidth, barHeight, [6, 6, 2, 2]);
-            vCtx.fill();
+            drawBar(x, y, barWidth, barHeight);
           }
         }
 
-        visualizerRaf = requestAnimationFrame(drawVisualizer);
+        if (isPlaying) visualizerRaf = requestAnimationFrame(drawVisualizer);
       }
 
       drawVisualizer();
@@ -1842,6 +1935,10 @@
             totalDurationEl.textContent = formatTime(track.duration);
           }
         }, { once: true });
+        tempAudio.addEventListener('error', () => {
+          track.broken = true;
+          renderPlaylist();
+        }, { once: true });
       }
 
       // Add local files
@@ -1853,7 +1950,7 @@
         }
 
         const wasEmpty = tracks.length === 0;
-        files.forEach((file) => {
+        files.forEach((file, i) => {
           const track = {
             id: `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
             name: cleanTrackName(file.name),
@@ -1861,14 +1958,17 @@
             file,
             url: URL.createObjectURL(file),
             duration: null,
-            coverUrl: null
+            coverUrl: null,
+            cover: null,
+            order: Date.now() * 1000 + i
           };
           tracks.push(track);
           loadTrackDuration(track);
+          saveTrack(track);
         });
 
         renderPlaylist();
-        showToast(`تمت إضافة ${files.length} ${files.length === 1 ? 'أغنية' : 'أغاني'} إلى القائمة`);
+        showToast(`تمت إضافة ${countLabel(files.length, true)} إلى القائمة`);
 
         if (wasEmpty) {
           loadTrack(0, true);
@@ -1878,7 +1978,7 @@
       // Render playlist with search filter
       function renderPlaylist() {
         const query = searchInput.value.trim().toLowerCase();
-        trackCountEl.textContent = `${tracks.length} أغنية`;
+        trackCountEl.textContent = countLabel(tracks.length);
         clearBtn.disabled = tracks.length === 0;
 
         playlistEl.innerHTML = '';
@@ -1947,7 +2047,7 @@
           ext.textContent = track.ext;
 
           const dur = document.createElement('span');
-          dur.textContent = track.duration ? formatTime(track.duration) : '--:--';
+          dur.textContent = track.broken ? 'لا يعمل' : track.duration ? formatTime(track.duration) : '--:--';
 
           meta.append(ext, dur);
           info.append(name, meta);
@@ -2008,6 +2108,7 @@
         if (index < 0 || index >= tracks.length) return;
         currentIndex = index;
         const track = tracks[index];
+        played.add(track.id);
 
         audio.src = track.url;
         audio.playbackRate = Number(speedSelect.value) || 1;
@@ -2060,6 +2161,7 @@
 
       function updatePlayUI(playing) {
         isPlaying = playing;
+        drawVisualizer();
         playIcon.style.display = playing ? 'none' : 'block';
         pauseIcon.style.display = playing ? 'block' : 'none';
         artDisc.classList.toggle('spinning', playing);
@@ -2067,13 +2169,14 @@
       }
 
       // Previous & Next
-      function getRandomIndex() {
-        if (tracks.length <= 1) return 0;
-        let next;
-        do {
-          next = Math.floor(Math.random() * tracks.length);
-        } while (next === currentIndex);
-        return next;
+      function getRandomIndex(fromEnded = false) {
+        let pool = tracks.map((_, i) => i).filter((i) => !played.has(tracks[i].id));
+        if (!pool.length) {
+          played.clear();
+          if (fromEnded && repeatMode === 'off') return -1;
+          pool = tracks.map((_, i) => i).filter((i) => tracks.length === 1 || i !== currentIndex);
+        }
+        return pool[Math.floor(Math.random() * pool.length)];
       }
 
       function playNext(fromEnded = false) {
@@ -2086,7 +2189,9 @@
         }
 
         if (isShuffle) {
-          loadTrack(getRandomIndex(), true);
+          const next = getRandomIndex(fromEnded);
+          if (next === -1) updatePlayUI(false);
+          else loadTrack(next, true);
           return;
         }
 
@@ -2117,6 +2222,7 @@
       function deleteTrack(index) {
         const [removed] = tracks.splice(index, 1);
         if (removed) {
+          forget((store) => store.delete(removed.id));
           URL.revokeObjectURL(removed.url);
           if (removed.coverUrl) URL.revokeObjectURL(removed.coverUrl);
         }
@@ -2146,6 +2252,8 @@
       // Clear entire playlist
       function clearPlaylist() {
         if (tracks.length === 0) return;
+        if (!confirm('هل تريد مسح كل الأغاني والصور المحفوظة؟')) return;
+        forget((store) => store.clear());
         tracks.forEach((t) => {
           URL.revokeObjectURL(t.url);
           if (t.coverUrl) URL.revokeObjectURL(t.coverUrl);
@@ -2184,6 +2292,7 @@
       dropZone.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          e.stopPropagation();
           fileInput.click();
         }
       });
@@ -2195,25 +2304,23 @@
         }
       });
 
-      // Drag and drop on dropZone and mainStage
+      // Drag and drop anywhere on the page
+      const hasFiles = (e) => e.dataTransfer?.types.includes('Files');
       ['dragenter', 'dragover'].forEach((evt) => {
-        mainStage.addEventListener(evt, (e) => {
+        document.addEventListener(evt, (e) => {
+          if (!hasFiles(e)) return;
           e.preventDefault();
           dropZone.classList.add('dragover');
         });
       });
-
-      ['dragleave', 'drop'].forEach((evt) => {
-        mainStage.addEventListener(evt, (e) => {
-          e.preventDefault();
-          dropZone.classList.remove('dragover');
-        });
+      document.addEventListener('dragleave', (e) => {
+        if (!e.relatedTarget) dropZone.classList.remove('dragover');
       });
-
-      mainStage.addEventListener('drop', (e) => {
-        if (e.dataTransfer?.files?.length) {
-          addFiles(e.dataTransfer.files);
-        }
+      document.addEventListener('drop', (e) => {
+        if (!hasFiles(e)) return;
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+        addFiles(e.dataTransfer.files);
       });
 
       searchInput.addEventListener('input', renderPlaylist);
@@ -2225,6 +2332,8 @@
 
       shuffleBtn.addEventListener('click', () => {
         isShuffle = !isShuffle;
+        played.clear();
+        if (tracks[currentIndex]) played.add(tracks[currentIndex].id);
         shuffleBtn.classList.toggle('active', isShuffle);
         showToast(isShuffle ? 'تم تفعيل التشغيل العشوائي' : 'تم إيقاف التشغيل العشوائي');
       });
@@ -2289,6 +2398,10 @@
       });
 
       // Audio events
+      audio.addEventListener('error', () => {
+        const track = tracks[currentIndex];
+        if (track) showToast(`تعذر تشغيل «${track.name}»: الملف تالف أو صيغته غير مدعومة`);
+      });
       audio.addEventListener('play', () => updatePlayUI(true));
       audio.addEventListener('pause', () => updatePlayUI(false));
       audio.addEventListener('ended', () => playNext(true));
@@ -2350,10 +2463,22 @@
         updateVolumeUI();
       });
 
+      // Mouse clicks shouldn't leave focus behind and capture Space
+      document.addEventListener('click', (e) => {
+        if (e.detail) e.target.closest('button')?.blur();
+      });
+      speedSelect.addEventListener('change', () => speedSelect.blur());
+      eqPreset.addEventListener('change', () => eqPreset.blur());
+
       // Keyboard shortcuts
       document.addEventListener('keydown', (e) => {
-        const tag = document.activeElement?.tagName;
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+        const el = document.activeElement;
+        const tag = el?.tagName;
+        if (tag === 'TEXTAREA' || tag === 'SELECT') return;
+        // sliders keep their arrow keys, but Space still plays / pauses
+        if (tag === 'INPUT' && !(el.type === 'range' && e.code === 'Space')) return;
+        // a button focused from the keyboard handles its own Space
+        if (tag === 'BUTTON' && e.code === 'Space') return;
 
         if (e.code === 'Space') {
           e.preventDefault();
@@ -2380,6 +2505,7 @@
           updateVolumeUI();
         }
       });
+      restoreLibrary();
     })();
   </script>
 </body>
