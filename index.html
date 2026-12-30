@@ -1289,6 +1289,8 @@
               </svg>
               تغيير الصورة
             </button>
+            <button class="btn-cover-action" id="allCoverBtn" type="button" disabled>صورة واحدة للكل</button>
+            <button class="btn-cover-action danger" id="removeAllCoverBtn" type="button" style="display:none;">إزالة صورة الكل</button>
             <button class="btn-cover-action danger" id="removeCoverBtn" type="button" style="display:none;">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="18" y1="6" x2="6" y2="18"></line>
@@ -1572,6 +1574,49 @@
       const volIconMute = document.getElementById('volIconMute');
       const volumeSlider = document.getElementById('volumeSlider');
       const toastEl = document.getElementById('toast');
+      const allCoverBtn = document.getElementById('allCoverBtn');
+      const removeAllCoverBtn = document.getElementById('removeAllCoverBtn');
+      let sharedUrl = null; // one cover for every track without its own
+      const coverOf = (track) => track.coverUrl || sharedUrl;
+
+      function refreshCovers() {
+        updateMainCoverUI();
+        renderPlaylist();
+        const track = tracks[currentIndex];
+        if (track && 'mediaSession' in navigator && navigator.mediaSession.metadata) {
+          const url = coverOf(track);
+          navigator.mediaSession.metadata.artwork = url ? [{ src: url }] : [];
+        }
+      }
+
+      function setSharedCover(file) {
+        if (!isImageFile(file)) {
+          showToast('يرجى اختيار ملف صورة مدعوم (JPG, PNG, WEBP, GIF)');
+          return;
+        }
+        if (tracks.some((t) => t.coverUrl) && !confirm('ستحل هذه الصورة محل صور الأغاني الحالية. هل تريد المتابعة؟')) return;
+        tracks.forEach((t) => {
+          if (!t.coverUrl) return;
+          URL.revokeObjectURL(t.coverUrl);
+          t.coverUrl = null;
+          t.cover = null;
+          saveTrack(t);
+        });
+        if (sharedUrl) URL.revokeObjectURL(sharedUrl);
+        sharedUrl = URL.createObjectURL(file);
+        dbRun((store) => store.put({ id: 'shared-cover', cover: file }))
+          .catch(() => showToast('تعذر الحفظ في المتصفح، قد تكون المساحة ممتلئة'));
+        refreshCovers();
+        showToast('تم تعيين الصورة لكل الأغاني');
+      }
+
+      function removeSharedCover() {
+        if (sharedUrl) URL.revokeObjectURL(sharedUrl);
+        sharedUrl = null;
+        forget((store) => store.delete('shared-cover'));
+        refreshCovers();
+        showToast('تمت إزالة صورة الكل');
+      }
 
       audio.volume = lastVolume;
 
@@ -1615,6 +1660,9 @@
           showToast('الحفظ غير متاح في هذا المتصفح');
           return;
         }
+        const shared = saved.find((t) => t.id === 'shared-cover');
+        if (shared && !sharedUrl) sharedUrl = URL.createObjectURL(shared.cover);
+        saved = saved.filter((t) => t.id !== 'shared-cover');
         const known = new Set(tracks.map((t) => t.id));
         const restored = saved
           .filter((t) => !known.has(t.id))
@@ -1688,6 +1736,8 @@
       // Update main player cover display
       function updateMainCoverUI() {
         const track = tracks[currentIndex];
+        allCoverBtn.disabled = !track;
+        removeAllCoverBtn.style.display = sharedUrl ? 'inline-flex' : 'none';
         if (!track) {
           artWrap.classList.remove('has-cover');
           artCoverImg.removeAttribute('src');
@@ -1696,14 +1746,13 @@
           return;
         }
         changeCoverBtn.disabled = false;
-        if (track.coverUrl) {
-          artCoverImg.src = track.coverUrl;
+        removeCoverBtn.style.display = track.coverUrl ? 'inline-flex' : 'none';
+        if (coverOf(track)) {
+          artCoverImg.src = coverOf(track);
           artWrap.classList.add('has-cover');
-          removeCoverBtn.style.display = 'inline-flex';
         } else {
           artWrap.classList.remove('has-cover');
           artCoverImg.removeAttribute('src');
-          removeCoverBtn.style.display = 'none';
         }
       }
 
@@ -1748,7 +1797,7 @@
         }
         if (index === currentIndex) {
           if ('mediaSession' in navigator && navigator.mediaSession.metadata) {
-            navigator.mediaSession.metadata.artwork = [];
+            navigator.mediaSession.metadata.artwork = sharedUrl ? [{ src: sharedUrl }] : [];
           }
           updateMainCoverUI();
         }
@@ -2016,9 +2065,9 @@
 
           const thumb = document.createElement('div');
           thumb.className = 'track-thumb';
-          if (track.coverUrl) {
+          if (coverOf(track)) {
             const img = document.createElement('img');
-            img.src = track.coverUrl;
+            img.src = coverOf(track);
             img.alt = track.name;
             thumb.appendChild(img);
           } else {
@@ -2127,7 +2176,7 @@
             title: track.name,
             artist: 'نبض | مشغل الموسيقى المحلي',
             album: track.ext,
-            artwork: track.coverUrl ? [{ src: track.coverUrl }] : []
+            artwork: coverOf(track) ? [{ src: coverOf(track) }] : []
           });
           navigator.mediaSession.setActionHandler('play', () => audio.play().catch(() => {}));
           navigator.mediaSession.setActionHandler('pause', () => audio.pause());
@@ -2260,6 +2309,8 @@
         });
         tracks = [];
         currentIndex = -1;
+        if (sharedUrl) URL.revokeObjectURL(sharedUrl);
+        sharedUrl = null;
         audio.pause();
         audio.removeAttribute('src');
         audio.load();
@@ -2280,9 +2331,17 @@
       changeCoverBtn.addEventListener('click', () => openCoverPicker(currentIndex));
       removeCoverBtn.addEventListener('click', () => removeTrackCover(currentIndex));
 
+      allCoverBtn.addEventListener('click', () => {
+        pendingCoverIndex = 'all';
+        coverInput.click();
+      });
+      removeAllCoverBtn.addEventListener('click', removeSharedCover);
+
       coverInput.addEventListener('change', (e) => {
         const file = e.target.files?.[0];
-        if (file && pendingCoverIndex !== -1) {
+        if (file && pendingCoverIndex === 'all') {
+          setSharedCover(file);
+        } else if (file && pendingCoverIndex !== -1) {
           setTrackCover(pendingCoverIndex, file);
         }
         pendingCoverIndex = -1;
